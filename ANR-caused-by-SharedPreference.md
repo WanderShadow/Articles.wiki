@@ -54,8 +54,11 @@ at java.lang.Thread.run(Thread.java:841)
 
 Here is a detailed explanation of how the codes work in Android N (codes is taken from [https://android.googlesource.com/platform/frameworks/base/+/nougat-mr1-release/core/java/android/app/SharedPreferencesImpl.java](https://android.googlesource.com/platform/frameworks/base/+/nougat-mr1-release/core/java/android/app/SharedPreferencesImpl.java)):
 
-**[SharedPreferencesImpl.java]**
-```
+Here is how `apply()` works:
+
+```java
+// File: SharedPreferencesImpl.java
+
 public void apply() {
     // This triggers save all changes in this editor to the in memory key-value map.
     // The return value is a MemoryCommitResult instance that can be used to listen for
@@ -101,13 +104,74 @@ So what is does is pretty simple: It calls `commitToMemory()` to commit the chan
 
 For comparasion we can also take a look at `commit()` method:
 
-> TODO
+```java
+public boolean commit() {
+	MemoryCommitResult mcr = commitToMemory();
+	SharedPreferencesImpl.this.enqueueDiskWrite(
+		mcr, null /* sync write on this thread okay */);
+	try {
+		mcr.writtenToDiskLatch.await();
+	} catch (InterruptedException e) {
+		return false;
+	}
+	notifyListeners(mcr);
+	return mcr.writeToDiskResult;
+}
+```
+
+All it does is commit to memory, write to disk and then wait for the write to finish.
+
+Then how does ANR happen? If you take a look at the stack trace at the very beginning it's actually happening at `QueuedWork.waitToFinish()`. Here is the code for that, including the comments in the original file:
+
+```java
+// File: QueuedWork.java
+
+/**
+ * Finishes or waits for async operations to complete.
+ * (e.g. SharedPreferences$Editor#startCommit writes)
+ *
+ * Is called from the Activity base class's onPause(), after
+ * BroadcastReceiver's onReceive, after Service command handling,
+ * etc.  (so async work is never lost)
+ */
+public static void waitToFinish() {
+	Runnable toFinish;
+	while ((toFinish = sPendingWorkFinishers.poll()) != null) {
+		toFinish.run();
+	}
+}
+```
+
+and also
+
+```java
+// File: ActivityThread.java
+
+private void handleStopActivity(IBinder token, boolean show, int configChanges, int seq) {
+	...
+	
+	// Make sure any pending writes are now committed.
+	if (!r.isPreHoneycomb()) {
+		QueuedWork.waitToFinish();
+	}
+
+	...
+}
+```
+
+The comments is saying that at some places in the application lifecycles, the application will call this method and wait for all runnables in `sPendingWorkFinishers` to finish. `sPendingWorkFinishers` contains all `awaitCommit` runnables that is added by each `apply()` method, and that means at those checkpoints like `Activity.onPause()` the app will block on main thread for all async shared preferences write to finish. If by any reasons the disk operation you have takes more than 5 seconds, ANR is triggered.
+
+What not clear to me is that why this kind of synchronization can make sure "async work is never lost". The async writing is always happening on a background thread with or without the blocking of main thread. If the process is getting killed, then the write can't be done anyway. Also if the system don't trigger a ANR at those points, the background tasks will likely got more time to finish.
 
 ## How to Fix
 
-> TODO
+1. Write better code. The default implementation of shared preference will read and write the whole xml file every time, so one should avoid storing large data like json or serialized data in the shared preferences. 
 
-***
+1. If the app scale is so large and that doesn't work, there is still ways to don't let main thread blocked by async writing and avoid this ANR. The possible solution is to use a background `commit()` instead of `apply()`, or modify the `QueuedWork` code to let the wait method return immediately. Note that these approaches somehow violates the original design of shared preference implementation, and should be used in cautions.
+
+1. Don't use the default implementation of shared preferences. Come up with your implementation or use an alternative. SQLite is not meant for that, but could be an option. There should be other alternatives you can find by a quick search. Even copy and modify the shared preferences code from Android might work, but you need to maintain that code by yourself since then:)
+
+## Note
 
 Note that this issue is fixed in Android O.
 
